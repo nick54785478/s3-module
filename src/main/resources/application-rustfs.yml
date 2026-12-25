@@ -1,0 +1,22 @@
+# =============================================================================
+# RustFS S3-Compatible Storage Profile (預設啟用)
+# 對應容器設定：docker-compose/rustfs/docker-compose.yml
+#   - S3 API Endpoint : http://localhost:9000
+#   - Web Console     : http://localhost:9001
+# 切換方式：於 application.yml 修改 spring.profiles.active 或設定環境變數 S3_PROVIDER=rustfs
+# =============================================================================
+s3:
+  endpoint: ${S3_ENDPOINT:http://localhost:9000}
+  public-endpoint: ${S3_PUBLIC_ENDPOINT:}
+  region: ${S3_REGION:us-east-1}
+  access-key: ${S3_ACCESS_KEY:rustfsadmin}
+  secret-key: ${S3_SECRET_KEY:rustfssecret123}
+  default-bucket: ${S3_DEFAULT_BUCKET:s3-test-bucket}
+  temp-bucket: ${S3_TEMP_BUCKET:s3-temp-bucket}
+  formal-bucket: ${S3_FORMAL_BUCKET:s3-test-bucket}
+  reconciliation:
+    enabled: ${S3_RECONCILIATION_ENABLED:true}
+    stale-threshold-minutes: ${S3_RECONCILIATION_STALE_MINUTES:5}
+    fixed-delay-ms: ${S3_RECONCILIATION_DELAY_MS:60000}
+  path-style-access: ${S3_PATH_STYLE_ACCESS:true}
+  checksum-when-required: ${S3_CHECKSUM_WHEN_REQUIRED:true}

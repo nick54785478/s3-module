@@ -1,0 +1,30 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:s3db-test;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+  h2:
+    console:
+      enabled: false
+
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+
+s3:
+  endpoint: http://localhost:9000
+  public-endpoint: http://localhost:9000
+  region: us-east-1
+  access-key: test-access-key
+  secret-key: test-secret-key
+  default-bucket: s3-test-bucket
+  temp-bucket: s3-temp-bucket
+  formal-bucket: s3-test-bucket
+  reconciliation:
+    enabled: false
+    stale-threshold-minutes: 5
+    fixed-delay-ms: 60000
+  path-style-access: true
+  checksum-when-required: true
