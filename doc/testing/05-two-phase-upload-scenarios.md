@@ -1,29 +1,31 @@
 # 分冊五：兩段式檔案上傳與正式綁定測試情境（`FileStorageController`）
 
 > **所屬端點**：`POST /api/v1/files/staging/presigned-upload`、`POST /api/v1/files/{fileId}/bind`  
-> **架構設計參考**：[two-phase-file-upload-analysis.md](../architecture/two-phase-file-upload-analysis.md)  
+> **架構設計參考**：[two-phase-file-upload-analysis.md](../architecture/two-phase-file-upload-analysis.md)（Staging Bucket ＋ TCC 三段式短交易 ＋ 逾時對帳補償）  
+> **測試前準備**：請先完成 [測試前必做準備清單](00-api-test-scenarios.md#1-測試前必做準備pre-test-checklist)，並手動建立 **`s3-temp-bucket`**（必建暫存區）與 **`s3-test-bucket`**（必建正式區）；測自訂正式桶 `TC-2P-07`/`08` 時選建 `s3-formal-archive`。  
 > **返回總覽**：[00-api-test-scenarios.md](00-api-test-scenarios.md)
 
 ---
 
-## 前置準備
+## 流程總覽（先看懂這張表再動手）
 
-請先完成 [測試前必做準備清單](00-api-test-scenarios.md#1-測試前必做準備pre-test-checklist)，並確認已依 [bucket-setup-guide.md](../guide/bucket-setup-guide.md) 於 RustFS 或 MinIO 手動建立以下 Bucket：
-- **暫存區 Bucket（`s3.temp-bucket`，必建）**：`s3-temp-bucket`（建議套用 24 小時自動刪除與 `AbortIncompleteMultipartUpload` Lifecycle Policy）
-- **正式區 Bucket（`s3.formal-bucket`，必建）**：`s3-test-bucket`
-- **自訂正式區 Bucket（選建，`TC-2P-07` / `TC-2P-08` 用）**：`s3-formal-archive`
+兩段式上傳讓前端先將檔案傳進**隔離暫存桶（`s3-temp-bucket`）**，直到使用者真正送出業務表單時，才由後端搬遷晉升至**正式桶（`s3-test-bucket`）**並清除暫存檔：
+
+| 步驟 | 呼叫對象 | 動作 | 關鍵輸入 | 關鍵產出（傳給下一步） | 測試工具 |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| **Step 1** | 本系統 `:8080` | `POST /api/v1/files/staging/presigned-upload` | 檔名 `manual.pdf` | **`fileId`** + **`tempPutUrl`**（強制指向 `s3-temp-bucket`，DB = `PENDING_UPLOAD`） | Swagger UI / Postman |
+| **Step 2** | **S3 / MinIO `:9000`** *(不經後端)* | `PUT {tempPutUrl}` | 本機檔 `manual.pdf` | S3 回 `200 OK`（暫存檔寫入 `s3-temp-bucket`） | PowerShell / Postman / `curl.exe` |
+| **Step 3** | 本系統 `:8080` | `POST /api/v1/files/{fileId}/bind` | Step 1 的 **`fileId`** | 跨桶搬遷 `s3-temp-bucket` → **`s3-test-bucket`**、刪暫存檔、DB 轉 **`ACTIVE`** | Swagger UI / Postman |
+| **Step 4** | 本系統 `:8080` + Console | 下載檔案 & 檢查雙桶 | Step 1 的 **`fileId`** | 正式桶可下載且有檔、暫存桶已自動清空 | 瀏覽器 / MinIO Console |
 
 ---
 
-## 1. 階段一：申請暫存區預簽名上傳網址（`POST /api/v1/files/staging/presigned-upload`）
+## 一、Happy Path 主流程（照 Step 1 → 4 順序一次跑完）
 
-### `TC-2P-01`：正常申請暫存區 PUT 預簽名網址並建立 `PENDING_UPLOAD` 紀錄
+### Step 1：向後端申請暫存區預簽名上傳網址（`TC-2P-01`）
 
-- **Gherkin**：
-  - **Given** `s3-temp-bucket` 已手動建立，客戶端欲預先上傳 `contract-2026.pdf`
-  - **When** 呼叫 `POST /api/v1/files/staging/presigned-upload` 指定 `tenantId = tenant-a` 與 `expiryMinutes = 10`
-  - **Then** 回傳 `201 Created` 且 `bucket` 強制為 `s3-temp-bucket`、URL 時效為 600 秒，H2 寫入 `PENDING_UPLOAD` 紀錄
-- **Request Data**：
+- **目的**：由後端在暫存區（`s3-temp-bucket`）預留上傳路徑並簽發限時 PUT 網址（前端無法自行指定正式桶）。
+- **Request Data**（於 Swagger UI 或 Postman 呼叫本系統 `localhost:8080`）：
   ```http
   POST /api/v1/files/staging/presigned-upload HTTP/1.1
   Host: localhost:8080
@@ -31,402 +33,183 @@
 
   {
     "tenantId": "tenant-a",
-    "originalFileName": "contract-2026.pdf",
+    "originalFileName": "manual.pdf",
     "contentType": "application/pdf",
     "expiryMinutes": 10
   }
   ```
-- **預期結果**：
-  - **HTTP Status**：`201 Created`
-  - **Response Body**：
-    ```json
-    {
-      "fileId": "2p0e8400-e29b-41d4-a716-446655440001",
-      "bucket": "s3-temp-bucket",
-      "objectKey": "tenant-a/2026/12/25/2p0e8400-e29b-41d4-a716-446655440001_contract-2026.pdf",
-      "url": "http://localhost:9000/s3-temp-bucket/tenant-a/2026/12/25/2p0e8400-e29b-41d4-a716-446655440001_contract-2026.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&...&X-Amz-Expires=600&X-Amz-Signature=<64-hex>",
-      "expiryMinutes": 10
-    }
-    ```
-  - **資料庫驗證**：`s3_object_metadata` 寫入 `bucket = 's3-temp-bucket'`、`target_bucket = NULL`、`status = 'PENDING_UPLOAD'`、`version = 0`。
-
----
-
-### `TC-2P-02`：省略選填欄位（`tenantId`、`contentType`、`expiryMinutes`）套用預設值
-
-- **Request Data**：
-  ```http
-  POST /api/v1/files/staging/presigned-upload HTTP/1.1
-  Host: localhost:8080
-  Content-Type: application/json
-
-  {
-    "originalFileName": "avatar.png"
-  }
-  ```
-- **預期結果**：
-  - **HTTP Status**：`201 Created`
-  - **Response Body**：
-    ```json
-    {
-      "fileId": "2p0e8400-e29b-41d4-a716-446655440002",
-      "bucket": "s3-temp-bucket",
-      "objectKey": "default/2026/12/25/2p0e8400-e29b-41d4-a716-446655440002_avatar.png",
-      "url": "http://localhost:9000/s3-temp-bucket/default/2026/12/25/2p0e8400-e29b-41d4-a716-446655440002_avatar.png?...&X-Amz-Expires=900&X-Amz-Signature=<64-hex>",
-      "expiryMinutes": 15
-    }
-    ```
-
----
-
-### `TC-2P-03`：必填欄位缺失或 `expiryMinutes` 超出 1 ~ 1440 分鐘合法範圍
-
-- **Request Data A（空白檔名）**：
-  ```http
-  POST /api/v1/files/staging/presigned-upload HTTP/1.1
-  Host: localhost:8080
-  Content-Type: application/json
-
-  {
-    "originalFileName": "   "
-  }
-  ```
-- **預期結果 A**：`400 Bad Request`
+- **預期結果（`201 Created`）**：
   ```json
   {
-    "code": "INVALID_REQUEST",
-    "message": "originalFileName: originalFileName 不可為空",
-    "timestamp": "2026-12-25T14:10:00"
+    "fileId": "<系統現場產生的隨機 UUID，以下記為 {fileId}>",
+    "bucket": "s3-temp-bucket",
+    "objectKey": "tenant-a/2026/12/25/{fileId}_manual.pdf",
+    "url": "http://localhost:9000/s3-temp-bucket/tenant-a/2026/12/25/{fileId}_manual.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&...&X-Amz-Expires=600&X-Amz-Signature=<64-hex>",
+    "expiryMinutes": 10
   }
   ```
-- **Request Data B（`expiryMinutes = 0` 或 `1441`）**：
-  ```http
-  POST /api/v1/files/staging/presigned-upload HTTP/1.1
-  Host: localhost:8080
-  Content-Type: application/json
-
-  {
-    "originalFileName": "contract.pdf",
-    "expiryMinutes": 0
-  }
-  ```
-- **預期結果 B**：`400 Bad Request`
-  ```json
-  {
-    "code": "INVALID_REQUEST",
-    "message": "expiryMinutes: expiryMinutes 至少為 1 分鐘",
-    "timestamp": "2026-12-25T14:10:05"
-  }
-  ```
+- **檢查點**：
+  - 記下回傳的 **`fileId`**（給 Step 3、4 用）與 **`url`**（記為 `{tempPutUrl}`，給 Step 2 用，**有效 10 分鐘**）。
+  - H2 `s3_object_metadata`：`bucket = 's3-temp-bucket'`、`target_bucket = NULL`、`status = 'PENDING_UPLOAD'`、`version = 0`。
 
 ---
 
-### `TC-2P-04`：暫存區 Bucket（`s3-temp-bucket`）尚未手動建立
+### Step 2：直傳本機檔案至暫存區 `s3-temp-bucket`（`TC-2P-05` 上半）
 
-- **前置條件**：RustFS／MinIO 尚未建立 `s3-temp-bucket`。
-- **Request Data**：同 `TC-2P-01`。
-- **預期結果**：
-  - **HTTP Status**：`502 Bad Gateway`
-  - **Response Body**：
-    ```json
-    {
-      "code": "STORAGE_ERROR",
-      "message": "目標 Bucket 不存在，請先於物件儲存服務手動建立: s3-temp-bucket",
-      "timestamp": "2026-12-25T14:11:00"
-    }
-    ```
-  - **資料庫驗證**：不應建立任何中繼資料紀錄。
+> [!IMPORTANT]
+> **這一步不經過本系統（`localhost:8080`）！**  
+> Swagger UI 上不會有這支 `PUT` API。請用 **PowerShell、`curl.exe` 或 Postman** 將本機檔案 `doc/testing/testData/manual.pdf` 直接送到 Step 1 回傳的 `{tempPutUrl}`（直連 `localhost:9000` 的 `s3-temp-bucket`）。
+
+任選一種方式執行即可：
+
+- **方式 A：PowerShell（推薦，於專案根目錄執行）**
+  ```powershell
+  $tempPutUrl = "<貼上 Step 1 回傳的 url>"
+  $filePath = ".\doc\testing\testData\manual.pdf"
+  Invoke-WebRequest -Method Put -Uri $tempPutUrl -InFile $filePath -ContentType "application/pdf"
+  ```
+- **方式 B：`curl.exe`（Windows PowerShell）**
+  ```powershell
+  curl.exe -i -X PUT --upload-file ".\doc\testing\testData\manual.pdf" -H "Content-Type: application/pdf" "<貼上 Step 1 回傳的 url>"
+  ```
+- **方式 C：Postman**
+  - Method 選 **`PUT`**、Auth 維持 **`No Auth`**、Body 選 **`binary`**（勿選 `form-data`），挑選 `doc/testing/testData/manual.pdf` 後貼上 `{tempPutUrl}` 送出。
+- **預期結果（MinIO / RustFS 直接回應）**：`200 OK` 且 Header 含 `ETag`。此時 MinIO / RustFS Console 的 **`s3-temp-bucket`** 可看到該暫存檔，而 **`s3-test-bucket` 仍完全乾淨無此檔**。
 
 ---
 
-## 2. 階段二：正式綁定與跨桶搬遷（`POST /api/v1/files/{fileId}/bind`）
+### Step 3：提交業務表單，呼叫 `/bind` 跨桶搬遷至正式區（`TC-2P-05` 下半）
 
-### `TC-2P-05`：正常流程 Happy Path（暫存區直傳完成 → 跨桶搬遷至正式區並啟用）
-
-- **前置條件**：客戶端已使用 `TC-2P-01` 取得的預簽名 URL，透過 HTTP `PUT` 將 `204800` bytes 檔案上傳至 `s3-temp-bucket`。
-- **Gherkin**：
-  - **Given** `2p0e8400-e29b-41d4-a716-446655440001` 處於 `PENDING_UPLOAD` 且實體檔存在於 `s3-temp-bucket`
-  - **When** 提交業務表單呼叫 `POST /api/v1/files/2p0e8400-e29b-41d4-a716-446655440001/bind`
-  - **Then** 回傳 `200 OK`，`bucket` 切換為 `s3-test-bucket`、`status` 更新為 `ACTIVE`，且 `s3-temp-bucket` 原暫存檔已刪除
-- **Request Data**：
+- **目的**：模擬使用者按下表單「送出」，後端以三段式短交易（`TX1 INITIALIZED` → 交易外 `Copy + Delete` → `TX2 ACTIVE`）將檔案從 `s3-temp-bucket` 晉升至 `s3-test-bucket`。
+- **Request Data**（**請將 `{fileId}` 替換為 Step 1 實際收到的 UUID**）：
   ```http
-  POST /api/v1/files/2p0e8400-e29b-41d4-a716-446655440001/bind HTTP/1.1
+  POST /api/v1/files/{fileId}/bind HTTP/1.1
   Host: localhost:8080
   Content-Type: application/json
 
   {
     "tenantId": "tenant-a",
     "targetBucket": "s3-test-bucket",
-    "contentLength": 204800
+    "contentLength": 242360
   }
   ```
-- **預期結果**：
-  - **HTTP Status**：`200 OK`
-  - **Response Body**：
-    ```json
-    {
-      "fileId": "2p0e8400-e29b-41d4-a716-446655440001",
-      "tenantId": "tenant-a",
-      "bucket": "s3-test-bucket",
-      "objectKey": "tenant-a/2026/12/25/2p0e8400-e29b-41d4-a716-446655440001_contract-2026.pdf",
-      "originalFileName": "contract-2026.pdf",
-      "contentType": "application/pdf",
-      "contentLength": 204800,
-      "status": "ACTIVE",
-      "createdAt": "2026-12-25T14:00:00",
-      "updatedAt": "2026-12-25T14:12:00"
-    }
-    ```
-  - **S3 與資料庫驗證**：
-    - `s3-test-bucket` 存在該物件且可透過 `GET /api/v1/files/{fileId}/content` 正常下載。
-    - `s3-temp-bucket` 原物件已被刪除。
-    - H2 `s3_object_metadata` 中 `bucket = 's3-test-bucket'`、`target_bucket = NULL`、`status = 'ACTIVE'`、`version` 遞增。
-
----
-
-### `TC-2P-06`：省略 Request Body 執行綁定（自動導向預設正式區 `s3-test-bucket`）
-
-- **前置條件**：`TC-2P-02` 的 `avatar.png` 已 PUT 至 `s3-temp-bucket`。
-- **Request Data**：
-  ```http
-  POST /api/v1/files/2p0e8400-e29b-41d4-a716-446655440002/bind HTTP/1.1
-  Host: localhost:8080
-  ```
-- **預期結果**：
-  - **HTTP Status**：`200 OK`
-  - **Response Body**：`bucket = "s3-test-bucket"`、`status = "ACTIVE"`、`contentLength = null`。
-
----
-
-### `TC-2P-07`：指定自訂正式區 Bucket 跨桶綁定
-
-- **前置條件**：已手動建立額外正式桶 `s3-formal-archive`，且待綁定暫存檔已上傳至 `s3-temp-bucket`。
-- **Request Data**：
-  ```http
-  POST /api/v1/files/2p0e8400-e29b-41d4-a716-446655440003/bind HTTP/1.1
-  Host: localhost:8080
-  Content-Type: application/json
-
+  > `tenantId`（選填，有填會檢核租戶歸屬防越權）、`targetBucket`（選填，未填預設 `s3-test-bucket`）、`contentLength`（選填）。
+- **預期結果（`200 OK`）**：
+  ```json
   {
-    "targetBucket": "s3-formal-archive",
-    "contentLength": 51200
-  }
-  ```
-- **預期結果**：
-  - **HTTP Status**：`200 OK`
-  - **Response Body**：`bucket = "s3-formal-archive"`、`status = "ACTIVE"`。
-
----
-
-### `TC-2P-08`：冪等重送驗證（相同正式桶直接回傳；變更正式桶則拒絕）
-
-- **前置條件**：`2p0e8400-e29b-41d4-a716-446655440001` 已於 `TC-2P-05` 綁定完成（`status = ACTIVE`, `bucket = s3-test-bucket`）。
-- **Request Data A（重送相同正式桶）**：
-  ```http
-  POST /api/v1/files/2p0e8400-e29b-41d4-a716-446655440001/bind HTTP/1.1
-  Host: localhost:8080
-  Content-Type: application/json
-
-  {
+    "fileId": "{fileId}",
     "tenantId": "tenant-a",
-    "targetBucket": "s3-test-bucket"
+    "bucket": "s3-test-bucket",
+    "objectKey": "tenant-a/2026/12/25/{fileId}_manual.pdf",
+    "originalFileName": "manual.pdf",
+    "contentType": "application/pdf",
+    "contentLength": 242360,
+    "status": "ACTIVE",
+    "createdAt": "2026-12-25T19:40:00",
+    "updatedAt": "2026-12-25T19:41:00"
   }
   ```
-- **預期結果 A**：
-  - **HTTP Status**：`200 OK`
-  - **驗證重點**：零 S3 `CopyObject`／`DeleteObject` 重複操作，直接回傳既有 `FileBoundResource`。
-- **Request Data B（企圖重綁至不同正式桶）**：
-  ```http
-  POST /api/v1/files/2p0e8400-e29b-41d4-a716-446655440001/bind HTTP/1.1
-  Host: localhost:8080
-  Content-Type: application/json
-
-  {
-    "tenantId": "tenant-a",
-    "targetBucket": "s3-formal-archive"
-  }
-  ```
-- **預期結果 B**：
-  - **HTTP Status**：`502 Bad Gateway`
-  - **Response Body**：
-    ```json
-    {
-      "code": "STORAGE_ERROR",
-      "message": "檔案 [2p0e8400-e29b-41d4-a716-446655440001] 已綁定至正式區 Bucket [s3-test-bucket]，無法重複變更至 [s3-formal-archive]",
-      "timestamp": "2026-12-25T14:15:00"
-    }
-    ```
 
 ---
 
-### `TC-2P-09`：租戶防越權檢核（IDOR Defense）
+### Step 4：雙桶搬遷與資料庫最終驗收
 
-- **前置條件**：檔案 `fileId` 屬於 `tenant-a`。
-- **Request Data**（`tenant-b` 企圖綁定 `tenant-a` 之暫存檔）：
-  ```http
-  POST /api/v1/files/2p0e8400-e29b-41d4-a716-446655440001/bind HTTP/1.1
-  Host: localhost:8080
-  Content-Type: application/json
-
-  {
-    "tenantId": "tenant-b"
-  }
-  ```
-- **預期結果**：
-  - **HTTP Status**：`400 Bad Request`
-  - **Response Body**：
-    ```json
-    {
-      "code": "INVALID_REQUEST",
-      "message": "無權綁定其他租戶的暫存檔案: 2p0e8400-e29b-41d4-a716-446655440001",
-      "timestamp": "2026-12-25T14:16:00"
-    }
-    ```
+1. **MinIO / RustFS Console 驗證**：
+   - **`s3-test-bucket`**（正式區）：已出現 `tenant-a/2026/12/25/{fileId}_manual.pdf`。
+   - **`s3-temp-bucket`**（暫存區）：原暫存檔已被自動刪除。
+2. **正式下載／預覽驗證**：於瀏覽器新分頁開啟 `http://localhost:8080/api/v1/files/{fileId}/content?download=false`，可正常預覽 `manual.pdf`。
+3. **H2 Console 驗證**：`bucket = 's3-test-bucket'`、`target_bucket = NULL`、`status = 'ACTIVE'`、`version` 已遞增（代表經過 TX1 → TX2）。
 
 ---
 
-### `TC-2P-10`：異常情境 A（尚未 PUT 暫存檔即呼叫綁定）與查無 `fileId`
+### 一鍵跑完 Happy Path（PowerShell 完整腳本）
 
-- **Request Data A（客戶端取得預簽名 URL 但未 PUT 檔案即呼叫 `/bind`）**：
-  ```http
-  POST /api/v1/files/2p0e8400-e29b-41d4-a716-446655440099/bind HTTP/1.1
-  Host: localhost:8080
-  ```
-- **預期結果 A**：
-  - **HTTP Status**：`502 Bad Gateway`
-  - **Response Body**：
-    ```json
-    {
-      "code": "STORAGE_ERROR",
-      "message": "暫存區尚未找到對應上傳檔案，無法執行綁定: s3-temp-bucket/default/2026/12/25/2p0e8400-e29b-41d4-a716-446655440099_ghost.pdf",
-      "timestamp": "2026-12-25T14:17:00"
-    }
-    ```
-  - **資料庫驗證**：`status` 維持 `PENDING_UPLOAD`（因交易外前置檢核已攔截，不會無謂寫入 `INITIALIZED`）。
-- **Request Data B（不存在的 `fileId`）**：
-  ```http
-  POST /api/v1/files/missing-2p-id/bind HTTP/1.1
-  Host: localhost:8080
-  ```
-- **預期結果 B**：
-  - **HTTP Status**：`404 Not Found`
-  - **Response Body**：
-    ```json
-    {
-      "code": "FILE_NOT_FOUND",
-      "message": "找不到指定的檔案中繼資料: missing-2p-id",
-      "timestamp": "2026-12-25T14:17:05"
-    }
-    ```
-
----
-
-### `TC-2P-11`：異常情境 B（搬遷失敗標記 `FAILED` 並保留暫存檔）與失敗後重試成功
-
-- **測試步驟**：
-  1. **模擬搬遷失敗**：檔案已 PUT 至 `s3-temp-bucket`，但在呼叫 `/bind` 時 S3 跨桶 `CopyObject` 發生逾時或權限異常（或於單元測試 `TwoPhaseFileUploadCommandServiceTest#bindFileMarksFailedOnCopyErrorAndSupportsRetryFromFailed` 驗證）。
-  2. **驗證失敗狀態**：
-     - API 回傳 `502 STORAGE_ERROR`。
-     - H2 `s3_object_metadata` 狀態於獨立短交易更新為 `status = 'FAILED'`。
-     - `s3-temp-bucket` 內的暫存檔**保持存在（未被刪除）**，方便維運排查或前端重試。
-  3. **模擬重試**：待 S3 恢復正常後，針對同一 `fileId` 再次呼叫 `POST /api/v1/files/{fileId}/bind`。
-- **預期重試結果**：
-  - **HTTP Status**：`200 OK`
-  - **狀態演進**：`FAILED` → `INITIALIZED`（TX1 CAS）→ 跨桶複製並刪除暫存檔 → `ACTIVE`（TX2 CAS）。
-
----
-
-### `TC-2P-12`：併發重複送出（CAS 防護）與非法狀態阻擋
-
-- **情境 A（併發搶鎖）**：
-  - 兩個表單提交請求同時呼叫 `POST /api/v1/files/{fileId}/bind`。
-  - 僅一個請求能成功透過資料庫 CAS（`WHERE status IN ('PENDING_UPLOAD', 'FAILED')`）將狀態推進為 `INITIALIZED` 並執行搬遷；另一個併發請求立即收到 `502 STORAGE_ERROR`（`檔案 [...] 目前正由其他請求處理中或狀態已變更，請勿重複提交`），不會觸發重複 `CopyObject`。
-- **情境 B（非法狀態，如 `ABORTED`）**：
-  - 若針對已中止（`status = ABORTED`）之 `fileId` 呼叫 `/bind`，狀態機 `FileLifecycleStatus.ABORTED.canTransitionTo(INITIALIZED)` 回傳 `false`，直接回傳 `502 STORAGE_ERROR`。
-
----
-
-## 3. 階段三／四：異常對帳補償與背景垃圾回收驗證
-
-### `TC-2P-13`：異常情境 C（搬遷成功但 DB 更新失敗／逾時卡在 `INITIALIZED`）補償對帳
-
-- **驗證方式**：可於 H2 Console（`http://localhost:8080/h2-console`）手動模擬三種逾時超過 5 分鐘的 `INITIALIZED` 紀錄，觀察排程 `SchedulingConfig`（每 60 秒觸發 `BindFileUseCase.reconcileStaleInitializedFiles()`）自動修復結果：
-  ```sql
-  -- 模擬逾時 10 分鐘仍卡在 INITIALIZED 的紀錄（假設該物件已手動存在於 s3-test-bucket）
-  UPDATE s3_object_metadata
-  SET status = 'INITIALIZED',
-      target_bucket = 's3-test-bucket',
-      updated_at = DATEADD('MINUTE', -10, CURRENT_TIMESTAMP)
-  WHERE file_id = '<fileId>';
-  ```
-- **三種分歧情境預期修復結果**（亦由自動化測試 `TwoPhaseFileUploadCommandServiceTest#reconcileStaleInitializedFilesRepairsAllThreeDivergenceCases` 覆蓋）：
-
-| 分歧情境 | 正式區物件 | 暫存區物件 | 對帳補償動作 | 最終 DB 狀態 |
-| :--- | :---: | :---: | :--- | :---: |
-| **Case 1：搬遷成功但 DB 斷線** | 存在 | 可能殘留 | 免重複 Copy；Best-Effort 刪除暫存檔；CAS 補寫正式區 `bucket` | **`ACTIVE`** |
-| **Case 2：TX1 成功後 Pod 崩潰** | 不存在 | 存在 | 冪等重試 `Copy(Temp -> Formal)` ＋ Best-Effort 刪除暫存檔 | **`ACTIVE`**（重試失敗轉 `FAILED`） |
-| **Case 3：暫存檔已過期被 GC 清除** | 不存在 | 不存在 | 記錄 `WARN` 並將狀態轉為失敗 | **`FAILED`** |
-
----
-
-### `TC-2P-14`：棄單孤兒暫存檔 Lifecycle Policy 自動回收驗證
-
-- **測試步驟**：
-  1. 呼叫 `TC-2P-01` 取得暫存預簽名 URL 並透過 `PUT` 上傳檔案至 `s3-temp-bucket`。
-  2. **不呼叫 `/bind`**（模擬使用者關閉瀏覽器放棄表單）。
-  3. 驗證 `s3-test-bucket`（正式區）完全無此檔案，零孤兒污染。
-  4. 確認 `s3-temp-bucket` 已依 [bucket-setup-guide.md](../guide/bucket-setup-guide.md#5-兩段式上傳暫存區s3-temp-bucket與-lifecycle-policy-設定) 套用 24 小時 `Expiration` 與 `AbortIncompleteMultipartUpload` Lifecycle Policy；待過期後儲存引擎將自動清除該暫存檔。
-
----
-
-## 4. 完整端對端 PowerShell 串測劇本
-
-於本機啟動 MinIO 或 RustFS（並確認已手動建立 `s3-temp-bucket` 與 `s3-test-bucket`）且啟動 `s3-module` 後，可直接執行以下腳本完成兩段式上傳端對端驗收：
+於專案根目錄直接執行，自動串完 Step 1 → Step 4 並加測冪等重送：
 
 ```powershell
-# 準備測試檔案
-"Two-Phase Upload Verification Content" | Out-File -FilePath .\two-phase-demo.txt -Encoding utf8
-$fileSize = (Get-Item .\two-phase-demo.txt).Length
+$filePath = ".\doc\testing\testData\manual.pdf"
+$fileSize = (Get-Item $filePath).Length
 
-# 1. 階段一：申請暫存區（s3-temp-bucket）預簽名 PUT 網址
-$stage1 = Invoke-RestMethod -Method Post `
+# Step 1：申請暫存區（s3-temp-bucket）預簽名 PUT 網址
+$step1 = Invoke-RestMethod -Method Post `
   -Uri "http://localhost:8080/api/v1/files/staging/presigned-upload" `
   -ContentType "application/json" `
-  -Body '{"tenantId":"tenant-e2e","originalFileName":"two-phase-demo.txt","contentType":"text/plain","expiryMinutes":10}'
+  -Body '{"tenantId":"tenant-a","originalFileName":"manual.pdf","contentType":"application/pdf","expiryMinutes":10}'
+Write-Host "[Step 1] OK -> fileId=$($step1.fileId), tempBucket=$($step1.bucket)"
 
-Write-Host "Stage 1 fileId = $($stage1.fileId), tempBucket = $($stage1.bucket)"
+# Step 2：直傳本機檔案至 s3-temp-bucket（不經過後端）
+$putResp = Invoke-WebRequest -Method Put -Uri $step1.url -InFile $filePath -ContentType "application/pdf"
+Write-Host "[Step 2] OK -> S3 Status=$($putResp.StatusCode), ETag=$($putResp.Headers['ETag'])"
 
-# 2. 階段一直傳：直接 PUT 檔案至 s3-temp-bucket
-Invoke-WebRequest -Method Put -Uri $stage1.url -InFile .\two-phase-demo.txt -ContentType "text/plain" | Out-Null
-
-# 3. 階段二：表單送出正式綁定（跨桶搬遷 s3-temp-bucket -> s3-test-bucket）
+# Step 3：表單送出正式綁定（跨桶搬遷 s3-temp-bucket -> s3-test-bucket）
 $bindBody = @{
-  tenantId      = "tenant-e2e"
+  tenantId      = "tenant-a"
   targetBucket  = "s3-test-bucket"
   contentLength = $fileSize
 } | ConvertTo-Json
-
-$stage2 = Invoke-RestMethod -Method Post `
-  -Uri "http://localhost:8080/api/v1/files/$($stage1.fileId)/bind" `
+$step3 = Invoke-RestMethod -Method Post `
+  -Uri "http://localhost:8080/api/v1/files/$($step1.fileId)/bind" `
   -ContentType "application/json" `
   -Body $bindBody
+Write-Host "[Step 3] OK -> formalBucket=$($step3.bucket), status=$($step3.status)"
 
-Write-Host "Stage 2 status = $($stage2.status), formalBucket = $($stage2.bucket)"
-
-# 4. 驗證：正式區可直接下載檔案內容
-$downloaded = Invoke-RestMethod -Method Get -Uri "http://localhost:8080/api/v1/files/$($stage1.fileId)/content"
-Write-Host "Downloaded content: $downloaded"
-
-# 5. 驗證冪等重送：再次呼叫 /bind 應直接回傳 200 ACTIVE
-$idempotent = Invoke-RestMethod -Method Post `
-  -Uri "http://localhost:8080/api/v1/files/$($stage1.fileId)/bind" `
+# Step 4：驗證冪等重送（重複呼叫 /bind 應零搬遷直接回 200 ACTIVE）
+$rebind = Invoke-RestMethod -Method Post `
+  -Uri "http://localhost:8080/api/v1/files/$($step1.fileId)/bind" `
   -ContentType "application/json" `
   -Body $bindBody
-Write-Host "Idempotent re-bind status = $($idempotent.status), bucket = $($idempotent.bucket)"
+Write-Host "[Step 4] Idempotent re-bind OK -> bucket=$($rebind.bucket), status=$($rebind.status)"
+Write-Host "預覽網址：http://localhost:8080/api/v1/files/$($step1.fileId)/content?download=false"
 ```
 
-### 驗收檢查點
-1. 步驟 1 回傳 `bucket = "s3-temp-bucket"`，此時查 `GET /api/v1/files/{fileId}` 顯示 `status = "PENDING_UPLOAD"`。
-2. 步驟 3 回傳 `bucket = "s3-test-bucket"` 且 `status = "ACTIVE"`。
-3. 於 MinIO / RustFS Console 確認：`s3-test-bucket` 出現該檔案，且 `s3-temp-bucket` 原暫存檔已被自動清除。
-4. 步驟 4 成功下載出 `"Two-Phase Upload Verification Content"`，步驟 5 冪等重送亦成功回傳 `ACTIVE`。
+---
+
+## 二、選填參數、自訂正式桶與冪等變體（Variant Cases）
+
+| 案例編號 | 端點與請求方式 | 預期結果 |
+| :--- | :--- | :--- |
+| **`TC-2P-02`** | `POST /api/v1/files/staging/presigned-upload`<br>僅傳必填 `{"originalFileName": "avatar.png"}` | `201 Created`：`bucket = "s3-temp-bucket"`、`tenantId = "default"`、`expiryMinutes = 15`（`X-Amz-Expires=900`） |
+| **`TC-2P-06`** | `POST /api/v1/files/{fileId}/bind`<br>完全省略 Request Body（或傳 `{}`） | `200 OK`：自動導向預設正式區 `s3-test-bucket`，`status = "ACTIVE"` |
+| **`TC-2P-07`** | `POST /api/v1/files/{fileId}/bind`<br>`{"targetBucket": "s3-formal-archive", "contentLength": 51200}` | `200 OK`：搬遷至自訂正式區 `s3-formal-archive`（須先手動建立）並轉 `ACTIVE` |
+| **`TC-2P-08A`** | 對已 `ACTIVE`（且位於 `s3-test-bucket`）的檔案**以相同正式桶**重送 `/bind` | `200 OK`：冪等直接回傳既有 `FileBoundResource`，不觸發重複 S3 搬遷 |
+| **`TC-2P-08B`** | 對已 `ACTIVE`（位於 `s3-test-bucket`）的檔案**改指定不同正式桶** `s3-formal-archive` 重送 `/bind` | `502 Bad Gateway`（`STORAGE_ERROR`）：拒絕重複變更正式區 Bucket |
+
+---
+
+## 三、異常、防越權與補償／GC 驗證（Error & Recovery Cases）
+
+### 3.1 API 異常與防禦速查表
+
+| 案例編號 | 端點與異常情境 | 預期 HTTP Status | 預期 `code` | 預期行為／錯誤訊息重點 |
+| :--- | :--- | :---: | :--- | :--- |
+| **`TC-2P-03`** | `POST /staging/presigned-upload`<br>空檔名 `{"originalFileName": "   "}` 或 `expiryMinutes: 0` / `1441` | `400 Bad Request` | `INVALID_REQUEST` | Jakarta Validation 欄位檢核失敗 |
+| **`TC-2P-04`** | `POST /staging/presigned-upload`<br>暫存桶 `s3-temp-bucket` 尚未手動建立 | `502 Bad Gateway` | `STORAGE_ERROR` | `目標 Bucket 不存在，請先於物件儲存服務手動建立: s3-temp-bucket`（不寫 DB） |
+| **`TC-2P-09`** | `POST /{fileId}/bind`（**IDOR 租戶防越權**）<br>檔案屬 `tenant-a`，請求卻帶 `{"tenantId": "tenant-b"}` | `400 Bad Request` | `INVALID_REQUEST` | `無權綁定其他租戶的暫存檔案: {fileId}` |
+| **`TC-2P-10A`** | `POST /{fileId}/bind`（**異常情境 A**）<br>執行完 Step 1 但跳過 Step 2（尚未 PUT 暫存檔）即綁定 | `502 Bad Gateway` | `STORAGE_ERROR` | `暫存區尚未找到對應上傳檔案，無法執行綁定: ...`（DB 維持 `PENDING_UPLOAD`） |
+| **`TC-2P-10B`** | `POST /api/v1/files/missing-2p-id/bind` | `404 Not Found` | `FILE_NOT_FOUND` | `找不到指定的檔案中繼資料: missing-2p-id` |
+| **`TC-2P-11`** | `POST /{fileId}/bind`（**異常情境 B：搬遷失敗＋重試**）<br>跨桶 `CopyObject` 逾時或失敗後，恢復並重新呼叫 `/bind` | 首次 `502`<br>重試 `200 OK` | 首次 `STORAGE_ERROR` | 首次獨立短交易標記 `FAILED` 且**保留暫存檔**；重試允許 `FAILED → INITIALIZED → ACTIVE` |
+| **`TC-2P-12`** | **CAS 併發重複送出** 或對 `ABORTED` 檔案呼叫 `/bind` | `502 Bad Gateway` | `STORAGE_ERROR` | 僅單一請求能 CAS 搶鎖進入 `INITIALIZED`，其餘與非法狀態一律阻擋 |
+
+### 3.2 `TC-2P-13`：異常情境 C（搬遷成功但 DB 更新失敗／逾時 `INITIALIZED` 對帳補償）
+
+可於 H2 Console（`http://localhost:8080/h2-console`）模擬超過 5 分鐘仍停留在 `INITIALIZED` 的紀錄，等待 `SchedulingConfig`（每 60 秒）自動執行 `reconcileStaleInitializedFiles()` 修復：
+
+```sql
+UPDATE s3_object_metadata
+SET status = 'INITIALIZED',
+    target_bucket = 's3-test-bucket',
+    updated_at = DATEADD('MINUTE', -10, CURRENT_TIMESTAMP)
+WHERE file_id = '<fileId>';
+```
+
+| 分歧情境 | 正式區物件 | 暫存區物件 | 排程對帳補償動作 | 最終 DB 狀態 |
+| :--- | :---: | :---: | :--- | :---: |
+| **Case 1：搬遷成功但 DB 斷線** | 存在 | 可能殘留 | 免重複 Copy；Best-Effort 刪除暫存檔；CAS 補寫正式區 `bucket` | **`ACTIVE`** |
+| **Case 2：TX1 成功後 Pod 崩潰** | 不存在 | 存在 | 冪等重試 `Copy(Temp → Formal)` ＋ Best-Effort 刪除暫存檔 | **`ACTIVE`**（重試失敗轉 `FAILED`） |
+| **Case 3：暫存檔已過期遭清除** | 不存在 | 不存在 | 記錄 `WARN` 並轉標記失敗 | **`FAILED`** |
+
+### 3.3 `TC-2P-14`：棄單孤兒暫存檔之 Lifecycle Policy 自動回收
+
+1. 執行 Step 1 + Step 2 將檔案 PUT 進 `s3-temp-bucket`，但**刻意不呼叫 Step 3 `/bind`**（模擬使用者放棄表單）。
+2. 確認 `s3-test-bucket`（正式區）完全零污染。
+3. 確認 `s3-temp-bucket` 已依 [bucket-setup-guide.md 第 5 節](../guide/bucket-setup-guide.md#5-兩段式上傳暫存區s3-temp-bucket與-lifecycle-policy-設定) 設定 24 小時 `Expiration` ＋ `AbortIncompleteMultipartUpload` Lifecycle Policy，由儲存引擎自動回收過期暫存檔。

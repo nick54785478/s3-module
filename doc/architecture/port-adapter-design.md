@@ -33,10 +33,12 @@ flowchart LR
             U4["CloneFileUseCase"]
             U5["GeneratePresignedUrlUseCase"]
             U6["ManageMultipartUploadUseCase"]
+            U7["BindFileUseCase"]
         end
 
         subgraph Services["CQRS Services (service)"]
             CMD["FileStorageCommandService"]
+            CMD2["TwoPhaseFileUploadCommandService"]
             QRY["FileStorageQueryService"]
         end
 
@@ -66,13 +68,15 @@ flowchart LR
     FE --> MC
     OC --> ASM
     MC --> ASM
-    OC --> U1 & U2 & U3 & U4 & U5
+    OC --> U1 & U2 & U3 & U4 & U5 & U7
     MC --> U6
 
     U1 & U3 & U4 & U5 & U6 -.->|implemented by| CMD
+    U7 -.->|implemented by| CMD2
     U2 -.->|implemented by| QRY
 
     CMD --> P1 & P2 & P3 & P4
+    CMD2 --> P1 & P2 & P3
     QRY --> P1 & P3
 
     A1 -.->|implements| P1
@@ -103,9 +107,10 @@ com.example.module
 │   ├── resource/out/                            # 純回應載體（N + Ved + Resource）
 │   └── advice/                                  # 全域例外轉換（GlobalExceptionHandler）
 ├── application/                                 # 應用層（UseCases、Ports、CQRS Services）
-│   ├── port/in/                                 # Inbound Ports（*UseCase）
+│   ├── port/in/                                 # Inbound Ports（*UseCase，含 BindFileUseCase）
 │   ├── port/out/                                # Outbound Ports（*Port / *RepositoryPort）
-│   ├── service/                                 # CQRS CommandService & QueryService
+│   ├── service/                                 # FileStorageCommandService, TwoPhaseFileUploadCommandService, FileStorageQueryService
+│   ├── status/                                  # FileLifecycleStatus（統一生命週期狀態機列舉）
 │   ├── command/                                 # 寫入命令載體（V + N + Command）
 │   ├── query/                                   # 查詢條件載體（V + N + Query）
 │   ├── dto/                                     # 純資料結果載體（N + Gotten/Searched + Result）
@@ -118,10 +123,8 @@ com.example.module
 │       ├── object/                              # ObjectMetadataEntity & ObjectMetadataJpaRepository
 │       └── multipart/                           # MultipartUploadSessionEntity & MultipartUploadSessionJpaRepository
 └── config/                                      # 配置層（The Dirtiest Layer：統一組裝外部框架 Bean）
-    ├── S3Properties.java                        # s3.* 外部化參數（跨廠商相容開關）
-    ├── S3ClientConfig.java                      # S3Client 與 S3Presigner Bean
-    ├── AsyncExecutorConfig.java                 # s3AsyncExecutor 執行緒池
-    └── OpenApiConfig.java                       # OpenAPI 3 / Swagger UI 元資訊
+    ├── config/                                  # S3ClientConfig, AsyncExecutorConfig, SchedulingConfig, OpenApiConfig
+    └── properties/                              # S3Properties（s3.* 外部化參數，跨廠商相容開關）
 ```
 
 ### 核心邊界守則
@@ -185,8 +188,8 @@ com.example.module
 
 ### 5.3 `FileMetadataRepositoryPort` ← `ObjectMetadataRepositoryAdapter`
 - **所在套件**：Port 於 `application.port.out`；Adapter 於 `infrastructure.adapter.persistence`（package-private）。
-- **持久化實體**：`ObjectMetadataEntity`（資料表 `s3_object_metadata`，索引 `idx_s3_object_bucket_key`、`idx_s3_object_tenant`）與 `ObjectMetadataJpaRepository`。
-- **合約方法**：`save(FileGottenResult)`、`findByFileId(String)`、`deleteByFileId(String)`。
+- **持久化實體**：`ObjectMetadataEntity`（資料表 `s3_object_metadata`，含 `@Version` 樂觀鎖、`target_bucket` 欄位，索引 `idx_s3_object_bucket_key`、`idx_s3_object_tenant`、`idx_s3_object_status_updated`）與 `ObjectMetadataJpaRepository`。
+- **合約方法**：`save(FileGottenResult)`、`findByFileId(String)`、`deleteByFileId(String)`、`tryTransitionStatus(...)`（原子 CAS 狀態轉換）、`tryCompleteBinding(...)`（原子完成綁定切換正式桶）、`findStaleByStatus(...)`（逾時搬遷對帳查詢）。
 
 ### 5.4 `MultipartUploadSessionRepositoryPort` ← `MultipartUploadSessionRepositoryAdapter`
 - **所在套件**：Port 於 `application.port.out`；Adapter 於 `infrastructure.adapter.persistence`（package-private）。
@@ -276,9 +279,10 @@ sequenceDiagram
 ## 7. 狀態機與全域例外轉換
 
 ### 7.1 狀態演進規則
-- **物件中繼資料（`s3_object_metadata.status`）**：
+- **物件中繼資料（`s3_object_metadata.status`，統一對應 `FileLifecycleStatus`）**：
   - 單檔直接上傳：`ACTIVE`
-  - 預簽名上傳／分段上傳：`PENDING_UPLOAD` → 確認或合併成功轉 `ACTIVE`；分段中止轉 `ABORTED`
+  - 單桶預簽名上傳／分段上傳：`PENDING_UPLOAD` → 確認或合併成功轉 `ACTIVE`；分段中止轉 `ABORTED`
+  - 兩段式雙桶暫存上傳：`PENDING_UPLOAD` → `INITIALIZED`（TX1 原子 CAS）→ `ACTIVE`（TX2 搬遷成功）或 `FAILED`（搬遷失敗保留暫存檔，可重試再進 `INITIALIZED`）
 - **分段上傳工作階段（`s3_multipart_upload_session.status`）**：
   - `INITIATED` → `COMPLETED`（合併成功）或 `ABORTED`（主動中止）
   - 非 `INITIATED` 狀態（已 `COMPLETED` 或 `ABORTED`）若再次請求簽發分片、合併或中止，一律拒絕並拋出 `FileStorageException`。
@@ -288,8 +292,8 @@ sequenceDiagram
 | 例外類型 | HTTP 狀態碼 | 錯誤代碼（`ErrorOccurredResource.code`） | 典型觸發情境 |
 | :--- | :--- | :--- | :--- |
 | `FileNotFoundException` | `404 Not Found` | `FILE_NOT_FOUND` | 查無 `fileId` 或 `uploadId` |
-| `MethodArgumentNotValidException` | `400 Bad Request` | `INVALID_REQUEST` | Request Resource 欄位驗證失敗（如空檔名、空 `partETags`） |
-| `FileStorageException` | `502 Bad Gateway` | `STORAGE_ERROR` | 底層 S3 操作異常、權限不足（403）、工作階段狀態不合法或預簽名尚未上傳 |
+| `MethodArgumentNotValidException` / `IllegalArgumentException` | `400 Bad Request` | `INVALID_REQUEST` | Request Resource 欄位驗證失敗、缺少必填參數或租戶歸屬不符（IDOR 防護） |
+| `FileStorageException` | `502 Bad Gateway` | `STORAGE_ERROR` | 底層 S3 操作異常、Bucket 未建立、權限不足（403）、工作階段／生命週期狀態不合法或預簽名尚未上傳 |
 
 ---
 

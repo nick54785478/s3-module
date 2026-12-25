@@ -155,6 +155,7 @@ src/main/java/com/example/module
 
 ### 架構設計文件（`doc/architecture/`）
 - [Port-Adapter（六角形架構）設計文件](doc/architecture/port-adapter-design.md)
+- [CQRS 與輕量級 TCC / Saga 設計文件](doc/architecture/cqrs-and-saga-design.md)
 - [持久化實體（Entity）與資料模型設計文件](doc/architecture/entity-design.md)
 - [預簽名直傳與下載架構設計（Valet Key Pattern 與四大上傳選型）](doc/architecture/presigned-url-design.md)
 - [兩段式檔案上傳模式架構分析與落地設計](doc/architecture/two-phase-file-upload-analysis.md)

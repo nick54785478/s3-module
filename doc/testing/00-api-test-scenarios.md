@@ -118,8 +118,8 @@ aws --endpoint-url http://localhost:9000 s3 ls
 | `FileStorageController` | `GET /api/v1/files` | `TC-OBJ-11` ~ `TC-OBJ-13` | [分冊一](01-object-crud-scenarios.md#4-分頁列舉檔案鍵值get-apiv1files) |
 | `FileStorageController` | `POST /api/v1/files/presigned-upload` | `TC-OBJ-14` ~ `TC-OBJ-17` | [分冊二](02-presigned-url-scenarios.md#step-1向後端申請預簽名上傳網址tc-obj-14) |
 | `FileStorageController` | `POST /api/v1/files/{fileId}/confirm` | `TC-OBJ-18` ~ `TC-OBJ-21` | [分冊二](02-presigned-url-scenarios.md#step-3通知後端確認上傳完成tc-obj-18-下半) |
-| `FileStorageController` | `POST /api/v1/files/staging/presigned-upload` | `TC-2P-01` ~ `TC-2P-04` | [分冊五](05-two-phase-upload-scenarios.md#1-階段一申請暫存區預簽名上傳網址post-apiv1filesstagingpresigned-upload) |
-| `FileStorageController` | `POST /api/v1/files/{fileId}/bind` | `TC-2P-05` ~ `TC-2P-14` | [分冊五](05-two-phase-upload-scenarios.md#2-階段二正式綁定與跨桶搬遷post-apiv1filesfileidbind) |
+| `FileStorageController` | `POST /api/v1/files/staging/presigned-upload` | `TC-2P-01` ~ `TC-2P-04` | [分冊五](05-two-phase-upload-scenarios.md#step-1向後端申請暫存區預簽名上傳網址tc-2p-01) |
+| `FileStorageController` | `POST /api/v1/files/{fileId}/bind` | `TC-2P-05` ~ `TC-2P-14` | [分冊五](05-two-phase-upload-scenarios.md#step-3提交業務表單呼叫-bind-跨桶搬遷至正式區tc-2p-05-下半) |
 | `FileStorageController` | `GET /api/v1/files/{fileId}/presigned-url` | `TC-OBJ-22` ~ `TC-OBJ-25` | [分冊二](02-presigned-url-scenarios.md#step-4取得預簽名預覽或下載連結tc-obj-22--tc-obj-23) |
 | `FileStorageController` | `POST /api/v1/files/{fileId}/clone` | `TC-OBJ-26` ~ `TC-OBJ-28` | [分冊一](01-object-crud-scenarios.md#5-複製檔案post-apiv1filesfileidclone) |
 | `FileStorageController` | `DELETE /api/v1/files/{fileId}` | `TC-OBJ-29` ~ `TC-OBJ-30` | [分冊一](01-object-crud-scenarios.md#6-刪除檔案delete-apiv1filesfileid) |
